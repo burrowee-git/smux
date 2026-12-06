@@ -304,6 +304,9 @@ func (s *Session) Accept() (io.ReadWriteCloser, error) {
 // closeStreams closes every registered stream and reclaims its receive tokens.
 func (s *Session) closeStreams() {
 	s.streams.DeleteMatching(func(_ uint32, stream *stream) (bool, bool) {
+		if stream.isReadClosed.Load() && stream.isWriteClosed.Load() {
+			return true, false
+		}
 		stream.sessionClose()
 		if n := stream.recycleTokens(); n > 0 {
 			s.bucket.Add(int32(n))
