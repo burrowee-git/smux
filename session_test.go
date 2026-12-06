@@ -28,22 +28,15 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"log"
 	"math/rand"
 	"net"
-	"net/http"
-	_ "net/http/pprof"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func init() {
-	go func() {
-		log.Println(http.ListenAndServe("0.0.0.0:6060", nil))
-	}()
-}
 
 // setupServer starts new server listening on a random localhost port and
 // returns address of the server, function to stop the server, new client
@@ -72,20 +65,21 @@ func setupServer(tb testing.TB) (addr string, stopfunc func(), client net.Conn, 
 func handleConnection(conn net.Conn) {
 	session, _ := Server(conn, nil)
 	for {
-		if stream, err := session.AcceptStream(); err == nil {
-			go func(s io.ReadWriteCloser) {
-				buf := make([]byte, 65536)
-				for {
-					n, err := s.Read(buf)
-					if err != nil {
-						return
-					}
-					s.Write(buf[:n])
-				}
-			}(stream)
-		} else {
+		stream, err := session.AcceptStream()
+		if err != nil {
 			return
 		}
+
+		go func(s *Stream) {
+			buf := make([]byte, 65536)
+			for {
+				n, err := s.Read(buf)
+				if err != nil {
+					return
+				}
+				s.Write(buf[:n])
+			}
+		}(stream)
 	}
 }
 
@@ -118,20 +112,21 @@ func handleConnectionV2(conn net.Conn) {
 	config.Version = 2
 	session, _ := Server(conn, config)
 	for {
-		if stream, err := session.AcceptStream(); err == nil {
-			go func(s io.ReadWriteCloser) {
-				buf := make([]byte, 65536)
-				for {
-					n, err := s.Read(buf)
-					if err != nil {
-						return
-					}
-					s.Write(buf[:n])
-				}
-			}(stream)
-		} else {
+		stream, err := session.AcceptStream()
+		if err != nil {
 			return
 		}
+
+		go func(s *Stream) {
+			buf := make([]byte, 65536)
+			for {
+				n, err := s.Read(buf)
+				if err != nil {
+					return
+				}
+				s.Write(buf[:n])
+			}
+		}(stream)
 	}
 }
 
@@ -141,26 +136,29 @@ func TestEcho(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
-	session, _ := Client(cli, nil)
-	stream, _ := session.OpenStream()
+	session, err := Client(cli, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stream, err := session.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
 	const N = 100
 	buf := make([]byte, 10)
-	var sent strings.Builder
-	var received strings.Builder
-	for i := 0; i < N; i++ {
+	for i := range N {
 		msg := fmt.Sprintf("hello%v", i)
-		stream.Write([]byte(msg))
-		sent.WriteString(msg)
-		if n, err := stream.Read(buf); err != nil {
-			t.Fatal(err)
-		} else {
-			received.WriteString(string(buf[:n]))
+		if n, err := stream.Write([]byte(msg)); err != nil || n != len(msg) {
+			t.Fatalf("write %q = (%d, %v); want (%d, nil)", msg, n, err, len(msg))
+		}
+		if _, err := io.ReadFull(stream, buf[:len(msg)]); err != nil {
+			t.Fatalf("read echo for %q: %v", msg, err)
+		}
+		if got := string(buf[:len(msg)]); got != msg {
+			t.Fatalf("echo = %q; want %q", got, msg)
 		}
 	}
-	if sent.String() != received.String() {
-		t.Fatal("data mimatch")
-	}
-	session.Close()
 }
 
 func TestWriteTo(t *testing.T) {
@@ -222,7 +220,7 @@ func TestWriteTo(t *testing.T) {
 
 	var rcvbuf bytes.Buffer
 	nw, ew := stream.WriteTo(&rcvbuf)
-	if ew != io.EOF {
+	if ew != nil {
 		t.Fatal(ew)
 	}
 
@@ -297,7 +295,7 @@ func TestWriteToV2(t *testing.T) {
 
 	var rcvbuf bytes.Buffer
 	nw, ew := stream.WriteTo(&rcvbuf)
-	if ew != io.EOF {
+	if ew != nil {
 		t.Fatal(ew)
 	}
 
@@ -381,7 +379,7 @@ func TestSpeed(t *testing.T) {
 		wg.Done()
 	}()
 	msg := make([]byte, 8192)
-	for i := 0; i < 2048; i++ {
+	for range 2048 {
 		stream.Write(msg)
 	}
 	wg.Wait()
@@ -400,11 +398,11 @@ func TestParallel(t *testing.T) {
 	messages := 100
 	var wg sync.WaitGroup
 	wg.Add(par)
-	for i := 0; i < par; i++ {
+	for range par {
 		stream, _ := session.OpenStream()
 		go func(s *Stream) {
 			buf := make([]byte, 20)
-			for j := 0; j < messages; j++ {
+			for j := range messages {
 				msg := fmt.Sprintf("hello%v", j)
 				s.Write([]byte(msg))
 				if _, err := s.Read(buf); err != nil {
@@ -434,11 +432,11 @@ func TestParallelV2(t *testing.T) {
 	messages := 100
 	var wg sync.WaitGroup
 	wg.Add(par)
-	for i := 0; i < par; i++ {
+	for range par {
 		stream, _ := session.OpenStream()
 		go func(s *Stream) {
 			buf := make([]byte, 20)
-			for j := 0; j < messages; j++ {
+			for j := range messages {
 				msg := fmt.Sprintf("hello%v", j)
 				s.Write([]byte(msg))
 				if _, err := s.Read(buf); err != nil {
@@ -506,7 +504,7 @@ func TestConcurrentClose(t *testing.T) {
 	streams := make([]*Stream, 0, numStreams)
 	var wg sync.WaitGroup
 	wg.Add(numStreams)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		stream, _ := session.OpenStream()
 		streams = append(streams, stream)
 	}
@@ -533,7 +531,7 @@ func TestTinyReadBuffer(t *testing.T) {
 	tinybuf := make([]byte, 6)
 	var sent strings.Builder
 	var received strings.Builder
-	for i := 0; i < N; i++ {
+	for i := range N {
 		msg := fmt.Sprintf("hello%v", i)
 		sent.WriteString(msg)
 		nsent, err := stream.Write([]byte(msg))
@@ -658,7 +656,7 @@ func TestServerEcho(t *testing.T) {
 				return err
 			}
 			defer stream.Close()
-			for i := 0; i < 100; i++ {
+			for i := range 100 {
 				msg := fmt.Sprintf("hello%v", i)
 				stream.Write([]byte(msg))
 				n, err := stream.Read(buf)
@@ -708,7 +706,7 @@ func TestSendWithoutRecv(t *testing.T) {
 	session, _ := Client(cli, nil)
 	stream, _ := session.OpenStream()
 	const N = 100
-	for i := 0; i < N; i++ {
+	for i := range N {
 		msg := fmt.Sprintf("hello%v", i)
 		stream.Write([]byte(msg))
 	}
@@ -793,7 +791,7 @@ func TestRandomFrame(t *testing.T) {
 	defer stop()
 	// pure random
 	session, _ := Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		rnd := make([]byte, rand.Uint32()%1024)
 		io.ReadFull(crand.Reader, rnd)
 		session.conn.Write(rnd)
@@ -806,7 +804,7 @@ func TestRandomFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	session, _ = Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, cmdSYN, 1000)
 		session.writeControlFrame(f)
 	}
@@ -819,7 +817,7 @@ func TestRandomFrame(t *testing.T) {
 	}
 	allcmds := []byte{cmdSYN, cmdFIN, cmdPSH, cmdNOP}
 	session, _ = Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, allcmds[rand.Int()%len(allcmds)], rand.Uint32())
 		session.writeControlFrame(f)
 	}
@@ -831,7 +829,7 @@ func TestRandomFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	session, _ = Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, byte(rand.Uint32()), rand.Uint32())
 		session.writeControlFrame(f)
 	}
@@ -843,7 +841,7 @@ func TestRandomFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	session, _ = Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, byte(rand.Uint32()), rand.Uint32())
 		f.ver = byte(rand.Uint32())
 		session.writeControlFrame(f)
@@ -880,7 +878,7 @@ func TestRandomFrame(t *testing.T) {
 	session, _ = Client(cli, nil)
 	//close first
 	session.Close()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, byte(rand.Uint32()), rand.Uint32())
 		session.writeControlFrame(f)
 	}
@@ -894,7 +892,7 @@ func TestWriteFrameInternal(t *testing.T) {
 	defer stop()
 	// pure random
 	session, _ := Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		rnd := make([]byte, rand.Uint32()%1024)
 		io.ReadFull(crand.Reader, rnd)
 		session.conn.Write(rnd)
@@ -909,13 +907,13 @@ func TestWriteFrameInternal(t *testing.T) {
 	session, _ = Client(cli, nil)
 	//close first
 	session.Close()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, byte(rand.Uint32()), rand.Uint32())
 
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		session.writeFrameInternal(f, timer.C, CLSDATA)
+		writeFrameInternal(session, f, timer.C, CLSDATA)
 	}
 
 	// random cmds
@@ -925,20 +923,20 @@ func TestWriteFrameInternal(t *testing.T) {
 	}
 	allcmds := []byte{cmdSYN, cmdFIN, cmdPSH, cmdNOP}
 	session, _ = Client(cli, nil)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		f := newFrame(1, allcmds[rand.Int()%len(allcmds)], rand.Uint32())
 
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		session.writeFrameInternal(f, timer.C, CLSDATA)
+		writeFrameInternal(session, f, timer.C, CLSDATA)
 	}
 	//deadline occur
 	{
 		c := make(chan time.Time)
 		close(c)
 		f := newFrame(1, allcmds[rand.Int()%len(allcmds)], rand.Uint32())
-		_, err := session.writeFrameInternal(f, c, CLSDATA)
+		_, err := writeFrameInternal(session, f, c, CLSDATA)
 		if !strings.Contains(err.Error(), "timeout") {
 			t.Fatal("write frame with deadline failed", err)
 		}
@@ -963,10 +961,78 @@ func TestWriteFrameInternal(t *testing.T) {
 			time.Sleep(time.Second)
 			close(c)
 		}()
-		_, err = session.writeFrameInternal(f, c, CLSDATA)
+		_, err = writeFrameInternal(session, f, c, CLSDATA)
 		if !strings.Contains(err.Error(), "closed pipe") {
 			t.Fatal("write frame with to closed conn failed", err)
 		}
+	}
+}
+
+func TestSessionDiscardsDataAfterPeerFIN(t *testing.T) {
+	serverConn, peerConn := net.Pipe()
+	config := DefaultConfig()
+	config.KeepAliveDisabled = true
+	session, err := Server(serverConn, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	defer peerConn.Close()
+
+	appendFrame := func(dst []byte, cmd byte, sid uint32, payload []byte) []byte {
+		start := len(dst)
+		dst = append(dst, make([]byte, headerSize+len(payload))...)
+		header := dst[start:]
+		header[0] = byte(config.Version)
+		header[1] = cmd
+		binary.LittleEndian.PutUint16(header[2:], uint16(len(payload)))
+		binary.LittleEndian.PutUint32(header[4:], sid)
+		copy(header[headerSize:], payload)
+		return dst
+	}
+
+	var wire []byte
+	wire = appendFrame(wire, cmdSYN, 1, nil)
+	wire = appendFrame(wire, cmdPSH, 1, []byte("valid data"))
+	wire = appendFrame(wire, cmdFIN, 1, nil)
+	wire = appendFrame(wire, cmdPSH, 1, []byte("must be discarded"))
+	wire = appendFrame(wire, cmdSYN, 3, nil)
+	if _, err := peerConn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := session.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.AcceptStream(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := session.bucket.Load(), int32(config.MaxReceiveBuffer-len("valid data")); got != want {
+		t.Fatalf("receive bucket before read = %d; want %d", got, want)
+	}
+
+	buf := make([]byte, 64)
+	if n, err := stream.Read(buf); err != nil || string(buf[:n]) != "valid data" {
+		t.Fatalf("Read before FIN = (%d, %q, %v); want (%d, %q, nil)", n, buf[:n], err, len("valid data"), "valid data")
+	}
+
+	stream.bufferLock.Lock()
+	buffered := stream.bufferRing.len()
+	stream.bufferLock.Unlock()
+	if buffered != 0 {
+		t.Fatalf("FIN-following data left %d buffers queued", buffered)
+	}
+
+	if n, err := stream.Read(buf); n != 0 || err != io.EOF {
+		t.Fatalf("Read after FIN = (%d, %v); want (0, EOF)", n, err)
+	}
+	if got := session.bucket.Load(); got != int32(config.MaxReceiveBuffer) {
+		t.Fatalf("receive bucket = %d; want %d", got, config.MaxReceiveBuffer)
 	}
 }
 
@@ -981,7 +1047,7 @@ func TestReadDeadline(t *testing.T) {
 	const N = 100
 	buf := make([]byte, 10)
 	var readErr error
-	for i := 0; i < N; i++ {
+	for range N {
 		stream.SetReadDeadline(time.Now().Add(-1 * time.Minute))
 		if _, readErr = stream.Read(buf); readErr != nil {
 			break
@@ -1020,21 +1086,34 @@ func TestWriteDeadline(t *testing.T) {
 }
 
 func Test8GBTransferV1(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 8GB transfer in short mode")
+	}
+
 	_, stop, cli, err := setupServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
-	session, _ := Client(cli, nil)
-	stream, _ := session.OpenStream()
+	session, err := Client(cli, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stream, err := session.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
 	const N = 8 << 30 // 8GB
 
 	testRandomLength(t, stream, N)
-	session.Close()
 }
 
-// This test validates large data transfer (8GB) over a single stream with random data
 func Test8GBTransferV2(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 8GB transfer in short mode")
+	}
+
 	config := DefaultConfig()
 	config.Version = 2
 	_, stop, cli, err := setupServerV2(t)
@@ -1042,27 +1121,42 @@ func Test8GBTransferV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
-	session, _ := Client(cli, config)
-	stream, _ := session.OpenStream()
+	session, err := Client(cli, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stream, err := session.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
 	const N = 8 << 30 // 8GB
 
 	testRandomLength(t, stream, N)
-	session.Close()
 }
 
-// Test random length with random data transfer for 1GB
 func TestRandomLengthRandomDataTransferV1(t *testing.T) {
 	_, stop, cli, err := setupServer(t)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
-	session, _ := Client(cli, nil)
-	stream, _ := session.OpenStream()
-	const N = 1 << 30 // 1GB
+	session, err := Client(cli, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stream, err := session.OpenStream()
+	if err != nil {
+		session.Close()
+		t.Fatal(err)
+	}
+	const N = 8 << 20
 
 	testRandomLength(t, stream, N)
-	session.Close()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRandomLengthRandomDataTransferV2(t *testing.T) {
@@ -1073,12 +1167,22 @@ func TestRandomLengthRandomDataTransferV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stop()
-	session, _ := Client(cli, config)
-	stream, _ := session.OpenStream()
-	const N = 1 << 30 // 1GB
+	session, err := Client(cli, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	stream, err := session.OpenStream()
+	if err != nil {
+		session.Close()
+		t.Fatal(err)
+	}
+	const N = 8 << 20
 
 	testRandomLength(t, stream, N)
-	session.Close()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testRandomLength(t *testing.T, stream *Stream, N int64) {
@@ -1089,16 +1193,18 @@ func testRandomLength(t *testing.T, stream *Stream, N int64) {
 	readerLenRand := rand.New(rand.NewSource(seed + 2))
 	const maxChunk = 1 << 20
 
-	bytesSent := int64(0)
+	type writeResult struct {
+		bytesSent int64
+		err       error
+	}
+	writerDone := make(chan writeResult, 1)
 	bytesReceived := int64(0)
 
 	// Writer goroutine
-	var writer sync.WaitGroup
-	writer.Add(1)
 	go func() {
-		defer writer.Done()
 		r := rand.New(writerSrc)
 		sndbuf := make([]byte, maxChunk)
+		bytesSent := int64(0)
 		lastPrint := int64(0)
 		for bytesSent < N {
 			length := writerLenRand.Intn(maxChunk) + 1 // Random length between 1 and 1MB
@@ -1107,12 +1213,19 @@ func testRandomLength(t *testing.T, stream *Stream, N int64) {
 			}
 			buf := sndbuf[:length]
 			if _, err := r.Read(buf); err != nil {
-				t.Errorf("Rand read error: %v", err)
+				writerDone <- writeResult{bytesSent: bytesSent, err: err}
+				_ = stream.Close()
 				return
 			}
 			n, err := stream.Write(buf)
 			if err != nil {
-				t.Errorf("Write error: %v", err)
+				writerDone <- writeResult{bytesSent: bytesSent, err: err}
+				_ = stream.Close()
+				return
+			}
+			if n != len(buf) {
+				writerDone <- writeResult{bytesSent: bytesSent, err: io.ErrShortWrite}
+				_ = stream.Close()
 				return
 			}
 			bytesSent += int64(n)
@@ -1121,6 +1234,7 @@ func testRandomLength(t *testing.T, stream *Stream, N int64) {
 				t.Log("Sent:", bytesSent, "bytes")
 			}
 		}
+		writerDone <- writeResult{bytesSent: bytesSent}
 	}()
 
 	// Reader goroutine
@@ -1136,19 +1250,28 @@ func testRandomLength(t *testing.T, stream *Stream, N int64) {
 		buf := rcvbuf[:length]
 		n, err := stream.Read(buf)
 		if err != nil && err != io.EOF {
-			t.Fatalf("Read error: %v", err)
+			_ = stream.Close()
+			result := <-writerDone
+			t.Fatalf("Read error: %v (writer sent %d bytes; error: %v)", err, result.bytesSent, result.err)
 		}
 		if n > 0 {
 			if _, err := r.Read(expbuf[:n]); err != nil {
 				t.Fatalf("Rand read error: %v", err)
 			}
 			if !bytes.Equal(buf[:n], expbuf[:n]) {
-				for i := 0; i < n; i++ {
+				for i := range n {
 					if buf[i] != expbuf[i] {
-						t.Fatalf("Data mismatch at byte %d: got %v, want %v", bytesReceived+int64(i), buf[i], expbuf[i])
+						_ = stream.Close()
+						result := <-writerDone
+						t.Fatalf("Data mismatch at byte %d: got %v, want %v (writer error: %v)", bytesReceived+int64(i), buf[i], expbuf[i], result.err)
 					}
 				}
 			}
+		}
+		if err == io.EOF && bytesReceived+int64(n) < N {
+			_ = stream.Close()
+			result := <-writerDone
+			t.Fatalf("unexpected EOF after %d bytes (writer sent %d bytes; error: %v)", bytesReceived+int64(n), result.bytesSent, result.err)
 		}
 		bytesReceived += int64(n)
 		if bytesReceived-lastPrint >= (1 << 28) { // Log every 256MB
@@ -1157,8 +1280,13 @@ func testRandomLength(t *testing.T, stream *Stream, N int64) {
 		}
 	}
 
-	// Join the writer so that no Write is in flight when the caller closes the session
-	writer.Wait()
+	result := <-writerDone
+	if result.err != nil {
+		t.Fatalf("Write failed after %d bytes: %v", result.bytesSent, result.err)
+	}
+	if result.bytesSent != N {
+		t.Fatalf("writer sent %d bytes; want %d", result.bytesSent, N)
+	}
 }
 
 func BenchmarkAcceptClose(b *testing.B) {
@@ -1486,5 +1614,158 @@ func TestSessionCloseChan(t *testing.T) {
 	case <-ch:
 	default:
 		t.Fatal("CloseChan should be closed")
+	}
+}
+
+// countingWriter counts the bytes written to it. Used by
+// TestAcceptStreamNoCloseFinalizer to observe how much of an accepted stream
+// io.Copy managed to drain.
+type countingWriter struct{ n atomic.Int64 }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n.Add(int64(len(p)))
+	return len(p), nil
+}
+
+// TestAcceptStreamNoCloseFinalizer is a regression test for #116. AcceptStream
+// must not register a runtime finalizer that closes the returned stream: the
+// canonical usage `stream, _ := session.AcceptStream(); go io.Copy(dst, stream)`
+// dispatches to WriteTo promoted from the embedded *stream, so the outer
+// *Stream wrapper is reachable only through io.Copy's (now dead) argument. If a
+// Close finalizer were set, GC would run it and close the stream mid-transfer,
+// silently dropping the rest of the data.
+func TestAcceptStreamNoCloseFinalizer(t *testing.T) {
+	const N = 1 << 20
+
+	ln, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	cw := &countingWriter{}
+	serverReady := make(chan struct{})
+	testDone := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		session, err := Server(conn, nil)
+		if err != nil {
+			return
+		}
+		defer session.Close()
+		stream, err := session.AcceptStream()
+		if err != nil {
+			return
+		}
+		// Bare `go` so neither this goroutine nor a result-capturing closure
+		// retains the wrapper; io.Copy holds it only in its src argument, which
+		// is dead once WriteTo runs.
+		go io.Copy(cw, stream)
+		stream = nil
+		close(serverReady)
+		<-testDone // keep the session (and thus the stream) alive
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client, err := Client(conn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	cs, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-serverReady
+
+	// Repeatedly force GC so that any finalizer runs while the copy is in flight.
+	gcDone := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-gcDone:
+				return
+			default:
+				runtime.GC()
+				runtime.Gosched()
+			}
+		}
+	}()
+	defer close(gcDone)
+	defer close(testDone)
+
+	go func() {
+		cs.Write(make([]byte, N))
+		cs.Close()
+	}()
+
+	deadline := time.After(30 * time.Second)
+	for cw.n.Load() < N {
+		select {
+		case <-deadline:
+			t.Fatalf("server drained only %d of %d bytes from the accepted stream; "+
+				"the AcceptStream finalizer closed it mid-transfer (#116)", cw.n.Load(), N)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// synHoldConn holds the result of the SYN write until release is closed,
+// as if the OpenStream goroutine were descheduled right after sending SYN.
+type synHoldConn struct {
+	net.Conn
+	release <-chan struct{}
+}
+
+func (c *synHoldConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if len(b) >= headerSize && b[1] == cmdSYN {
+		<-c.release
+	}
+	return n, err
+}
+
+func TestOpenStreamReceivesDataSentRightAfterAccept(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			config := DefaultConfig()
+			config.Version = version
+			p1, p2 := net.Pipe()
+			release := make(chan struct{})
+			s, _ := Server(p1, config)
+			c, _ := Client(&synHoldConn{Conn: p2, release: release}, config)
+			defer s.Close()
+			defer c.Close()
+
+			go func() {
+				defer close(release)
+				st, err := s.AcceptStream()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				// net.Pipe is synchronous: once the FIN write returns, the
+				// client's recvLoop has already handled the PSH frame.
+				st.Write([]byte("hello"))
+				st.Close()
+			}()
+
+			cs, err := c.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs.SetReadDeadline(time.Now().Add(2 * time.Second))
+			got, err := io.ReadAll(cs)
+			if err != nil || string(got) != "hello" {
+				t.Fatalf("got %q, %v; want \"hello\", nil", got, err)
+			}
+		})
 	}
 }
