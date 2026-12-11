@@ -322,6 +322,12 @@ func (s *Session) Close() error {
 	}
 
 	close(s.done)
+	s.streams.Range(func(_ uint32, stream *stream) bool {
+		if !stream.isReadClosed.Load() || !stream.isWriteClosed.Load() {
+			stream.sessionClose()
+		}
+		return true
+	})
 	// Closing the connection interrupts recvLoop/sendLoop if they are blocked
 	// in connection I/O; wait for those loops and shaperLoop before reclaiming
 	// streams and their receive buffers.
