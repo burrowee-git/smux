@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -80,7 +79,7 @@ func bothHalvesClosedWithTail(t *testing.T, client, server *Session) *Stream {
 	}
 
 	select {
-	case <-a.chFinEvent:
+	case <-a.readDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("peer FIN was not processed")
 	}
@@ -92,7 +91,7 @@ func waitStreamsReleased(t *testing.T, sess *Session) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		streams := sess.NumStreams()
-		bucket := atomic.LoadInt32(&sess.bucket)
+		bucket := sess.bucket.Load()
 		if streams == 0 && bucket == int32(sess.config.MaxReceiveBuffer) {
 			return
 		}
@@ -164,7 +163,7 @@ func TestBothHalvesClosedRetainedStreamCountsLikeAnOpenStream(t *testing.T) {
 				t.Fatalf("NumStreams = %d, want 1", n)
 			}
 			want := int32(client.config.MaxReceiveBuffer - len("tail"))
-			if got := atomic.LoadInt32(&client.bucket); got != want {
+			if got := client.bucket.Load(); got != want {
 				t.Fatalf("bucket = %d, want %d", got, want)
 			}
 		})
@@ -190,7 +189,7 @@ func TestSessionCloseKeepsRetainedStreamsReadable(t *testing.T) {
 				t.Fatalf("NumStreams = %d, want 0", n)
 			}
 			want := int32(client.config.MaxReceiveBuffer)
-			if got := atomic.LoadInt32(&client.bucket); got != want {
+			if got := client.bucket.Load(); got != want {
 				t.Fatalf("bucket = %d, want %d", got, want)
 			}
 		})
